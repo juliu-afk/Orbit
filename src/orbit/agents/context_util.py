@@ -18,9 +18,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-# 延迟导入——避免循环依赖
-from orbit.compression.token_counter import count_tokens  # noqa: E402
-
 # ── 上下文参数 ──────────────────────────────────────────
 
 _HISTORY_TOKEN_BUDGET = 16_000  # 对话历史 token 上限（动态 min(16K, 30%剩余窗口)）
@@ -72,6 +69,7 @@ def _build_history_block(history: list[dict[str, str]]) -> str:
     if not history:
         return ""
 
+    from orbit.compression.token_counter import count_tokens  # lazy import
     kept: list[str] = []
     token_used = count_tokens(_OMITTED_MSG) + 20
 
@@ -146,7 +144,7 @@ def _build_history_block_with_relevance(
     if len(history) <= 30:
         return _build_history_block(history)
 
-    from orbit.compression.token_counter import count_tokens
+    from orbit.compression.token_counter import count_tokens  # lazy import
 
     # 最近 N 条保留（时间序）
     recent = history[-20:]

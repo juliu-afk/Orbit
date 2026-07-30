@@ -16,8 +16,6 @@ from typing import Any
 
 import structlog
 
-from orbit.agents.context_util import GrillRequest
-
 logger = structlog.get_logger("orbit.agents.grill")
 
 # 人类求助上限——防止骚扰用户
@@ -67,6 +65,7 @@ async def query_upstream(params: dict) -> dict:
     Returns:
         {answer, source_agent, cached}
     """
+    from orbit.agents.context_util import GrillRequest  # lazy import
     try:
         grill = GrillRequest(**params)
     except Exception as e:

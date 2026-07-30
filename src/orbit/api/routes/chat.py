@@ -337,70 +337,6 @@ async def _handle_parse_command(ws: WebSocket, text: str) -> None:
         await _send(ws, 1, None, f"文档解析失败: {e}")
 
 
-async def _handle_compact_command(ws: WebSocket, text: str) -> None:
-    """/compact [可选提示]——手动触发上下文压缩。"""
-    guidance = text[9:].strip()  # "/compact " 之后的文本
-    await _send(ws, 0, {"type": "chat", "reply": "正在压缩上下文…", "agent_role": "System"})
-
-    try:
-        msgs = _session_registry.get_messages(
-            ws.query_params.get("session_id", ""), limit=500
-        ) if ws.query_params.get("session_id") else []
-        if not msgs:
-            await _send(ws, 0, {"type": "chat", "reply": "当前无对话历史可压缩。", "agent_role": "System"})
-            return
-
-        from orbit.compression.compressor import ContextCompressor
-        from orbit.compression.models import CompressionAction
-
-        compressor = ContextCompressor()
-        messages = [{"role": m.role, "content": m.content} for m in msgs]
-        result = await compressor.compress(messages, task_id="compact_manual")
-
-        summary = ""
-        for m in result.compressed_messages if hasattr(result, "compressed_messages") else messages:
-            if m.get("role") == "system" and "上下文压缩" in str(m.get("content", "")):
-                summary = str(m.get("content", ""))
-                break
-
-        reply = f"上下文压缩完成。\n原始: {result.original_tokens} tokens → 压缩后: {result.compressed_tokens} tokens"
-        if guidance:
-            reply += f"\n提示: {guidance}"
-        if summary:
-            reply += f"\n\n{summary[:1000]}"
-        await _send(ws, 0, {"type": "chat", "reply": reply, "agent_role": "System"})
-    except Exception as e:
-        logger.warning("compact_command_failed", error=str(e))
-        await _send(ws, 1, None, f"压缩失败: {e}")
-
-
-async def _generate_session_title(session_id: str, first_message: str) -> None:
-    """V16.0 Phase A: T2模型异步生成会话标题——不阻塞聊天。"""
-    try:
-        from orbit.gateway.schemas import LLMRequest
-        from orbit.integration.wiring import get_wiring
-        wiring = get_wiring()
-        if not wiring:
-            return
-        llm = wiring._get_llm_client()
-        if not llm:
-            return
-        req = LLMRequest(
-            prompt=f"Generate a short title (≤20 chars) for this conversation:\n{first_message[:200]}",
-            system_prompt="You are a title generator. Output ONLY the title, no quotes, no explanation.",
-            temperature=0.3,
-            max_tokens=20,
-        )
-        resp = await llm.generate(req, task_id=f"title_{session_id}")
-        title = (resp.content or "新对话").strip()[:50]
-        conn = _session_registry._get_conn()
-        conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
-        conn.commit()
-        logger.info("session_title_generated", session_id=session_id[:8], title=title)
-    except Exception:
-        pass  # fail-open: 标题生成失败不影响主流程
-
-
 async def _handle_chat(
     ws: WebSocket,
     text: str,
@@ -428,22 +364,6 @@ async def _handle_chat(
         await ws.send_text(msg)
     set_context(chat_mode=chat_mode, session_id=session_id, ws_sender=_ws_send)
 
-    # V16.0 Phase A: 会话锁——同session串行处理
-    lock = None
-    if session_id:
-        lock = _session_registry.get_session_lock(session_id)
-        await lock.acquire()
-
-    # V16.0 Phase A: 自动标题生成——仅首条用户消息触发
-    if session_id:
-        try:
-            msgs = _session_registry.get_messages(session_id, limit=0)  # 取全量判断
-            if len(msgs) <= 1:  # 仅首条用户消息时触发
-                import asyncio as _asyncio
-                _asyncio.create_task(_generate_session_title(session_id, text))
-        except Exception:
-            pass
-
     # ---- Phase 0: /slash 命令路由（SkillRegistry 动态匹配）----
     if text.strip().startswith("/"):
         # 保留已有硬编码命令（向后兼容）
@@ -458,9 +378,6 @@ async def _handle_chat(
             return
         if text.strip().startswith("/parse"):
             await _handle_parse_command(ws, text.strip())
-            return
-        if text.strip().startswith("/compact ") or text.strip() == "/compact":
-            await _handle_compact_command(ws, text.strip())
             return
 
         # NEW: SkillRegistry 动态匹配——新增 Skill 无需改此处代码
@@ -546,13 +463,9 @@ async def _handle_chat(
             if skill_confidence >= 0.7:
                 # 直接触发
                 logger.info("skill_auto_trigger", name=skill_name, confidence=skill_confidence)
-                reply_text = f"🔧 启动技能「{skill.description}」..."
-                if session_id:
-                    _session_registry.add_message(session_id=session_id, role="user", content=text)
-                    _session_registry.add_message(session_id=session_id, role="assistant", content=reply_text, status="sent")
                 await _send(ws, 0, {
                     "type": "chat",
-                    "reply": reply_text,
+                    "reply": f"🔧 启动技能「{skill.description}」...",
                     "agent_role": "Chatter",
                 })
                 await _execute_skill(ws, skill, text, session_id, chat_mode)
@@ -575,13 +488,9 @@ async def _handle_chat(
     if intent == "chain" and chain_skills:
         # 多步编排 → ComposeOrchestrator
         logger.info("chain_trigger", skills=chain_skills)
-        reply_text = f"🔗 启动编排链: {' → '.join(chain_skills)}..."
-        if session_id:
-            _session_registry.add_message(session_id=session_id, role="user", content=text)
-            _session_registry.add_message(session_id=session_id, role="assistant", content=reply_text, status="sent")
         await _send(ws, 0, {
             "type": "chat",
-            "reply": reply_text,
+            "reply": f"🔗 启动编排链: {' → '.join(chain_skills)}...",
             "agent_role": "Chatter",
         })
         await _execute_chain(ws, chain_skills, text, session_id, chat_mode)
@@ -597,15 +506,12 @@ async def _handle_chat(
         if candidates:
             result_data["candidates"] = candidates
 
-        # V16.0 Phase A: 先存占位→后发→更新（掉线不丢消息）
-        placeholder_id = None
         if session_id:
             try:
                 _session_registry.add_message(session_id=session_id, role="user", content=text)
-                placeholder_id = _session_registry.add_message(
-                    session_id=session_id, role="assistant", content=chatter_reply,
-                    status="pending",
-                ).id
+                _session_registry.add_message(
+                    session_id=session_id, role="agent", content=chatter_reply
+                )
                 _session_registry.touch(session_id)
             except Exception:
                 pass
@@ -668,9 +574,8 @@ async def _handle_chat(
             _session_registry.add_message(session_id=session_id, role="user", content=text)
             _session_registry.add_message(
                 session_id=session_id,
-                role="assistant",
+                role="agent",
                 content=result_data["reply"],
-                structured_output=_json.dumps(prd_raw) if prd_raw else "",
                 candidates=candidates or None,
             )
             _session_registry.touch(session_id)
@@ -678,17 +583,6 @@ async def _handle_chat(
             pass
 
     await _send(ws, 0, result_data)
-    # V16.0 Phase A: 发送成功→更新占位为 sent
-    if placeholder_id and session_id:
-        try:
-            _session_registry.update_message(placeholder_id, status="sent",
-                input_tokens=0, output_tokens=0)
-        except Exception:
-            pass
-
-    # V16.0 Phase A: 释放会话锁
-    if lock:
-        lock.release()
 
 
 async def _handle_confirm(
@@ -731,67 +625,14 @@ async def _handle_confirm(
             _scheduler, prd_text[:5000], session_id=session_id or "", project_name=project_name or ""
         )
 
-        # V15.3 US2: 生成交接摘要 + 提取 user_goal
-        user_goal = prd.goal if hasattr(prd, "goal") else ""
-        handoff_summary = ""
-        history_block = ""  # 初始化——即使 session 无历史也不报 NameError
-        try:
-            msgs = _session_registry.get_messages(session_id, limit=100) if session_id else []
-            if msgs:
-                from orbit.agents.context_util import _build_history_block
-                history_block = _build_history_block([
-                    {"role": m.role, "content": m.content} for m in msgs
-                ])
-                # T2 模型生成交接摘要
-                from orbit.compression.compressor import ContextCompressor, SUMMARY_PROMPT_CHAT
-                from orbit.gateway.schemas import LLMRequest
-                from orbit.integration.wiring import get_wiring
-                wiring = get_wiring()
-                if wiring:
-                    llm = wiring._get_llm_client()
-                    if llm:
-                        summary_prompt = SUMMARY_PROMPT_CHAT.format(
-                            conversation=history_block[:4000]
-                        )
-                        req = LLMRequest(
-                            prompt=summary_prompt,
-                            system_prompt="你是一个交接摘要助手。",
-                            temperature=0.3,
-                            max_tokens=500,
-                        )
-                        resp = await llm.generate(req, task_id=task_id)
-                        handoff_summary = (resp.content or "")[:500]
-        except Exception:
-            pass  # fail-open: 摘要失败不阻塞任务创建
-
         try:
             if _scheduler is not None:
-                _scheduler.spawn_task(
-                    task_id, prd_text[:5000],
-                    session_id=session_id or "",
-                    user_goal=user_goal,
-                    handoff_summary=handoff_summary,
-                    conversation_history=history_block if history_block else "",
-                )
+                _scheduler.spawn_task(task_id, prd_text[:5000])
         except Exception as e:
             import structlog as _sl
 
             _sl.get_logger().warning("run_task_trigger_failed", task_id=task_id, error=str(e))
 
-        # V16.0 Phase F: 记录情景记忆——供GEPA进化
-        try:
-            from orbit.memory.episodic import EpisodicMemory
-            em = EpisodicMemory(db_path=SessionRegistry()._db_path)
-            em.record_event(
-                task_id=task_id,
-                title="任务创建",
-                outcome="task_created",
-                tags=["prd_confirmed", project_name or ""],
-            )
-        except Exception as e:
-            logger.warning("episodic_record_failed", error=str(e)[:200])
-
-        reply_text = f"已创建任务 {task_id}，进入开发流程。"
         await _send(
             ws,
             0,
@@ -799,12 +640,9 @@ async def _handle_confirm(
                 "type": "task_created",
                 "task_id": task_id,
                 "state": task_resp.state.value,
-                "message": reply_text,
+                "message": "已创建任务，进入开发流程",
             },
         )
-        if session_id:
-            _session_registry.add_message(session_id=session_id, role="user", content=text)
-            _session_registry.add_message(session_id=session_id, role="assistant", content=reply_text, status="sent")
     except Exception as e:
         await _send(ws, 1, None, f"创建任务失败: {e}")
 
